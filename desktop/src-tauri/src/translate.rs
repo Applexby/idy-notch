@@ -1,10 +1,9 @@
 //! Traducción automática de letras (servicios públicos de Google Translate, sin clave).
 //! Se llama solo cuando eliges ver la letra traducida; el resultado se guarda en caché en la app.
 //!
-//! Hay tres caminos, del más rápido al más seguro, porque Google a veces rechaza alguno:
-//!  1. POST a translate_a/single con varias líneas juntas (sin límite de URL).
-//!  2. GET a translate_a/t con un parámetro q por línea (una traducción por línea, sin depender del salto de línea).
-//!  3. Línea por línea.
+//! Se prueba primero Microsoft y, si falla, Google:
+//!  1. Traductor de Microsoft Edge: toda la letra en una sola petición, una traducción por línea.
+//!  2. Google (translate_a/single y translate_a/t), con pausa de 15 min si responde 429.
 //! Si algo falla en un trozo, se sigue con el resto: es mejor una letra casi completa que nada.
 
 use serde::Serialize;
@@ -108,71 +107,148 @@ fn chunks(lines: &[String], idx: &[usize], max_chars: usize, max_lines: usize) -
     out
 }
 
+// ───────── Microsoft (traductor gratuito de Edge) ─────────
+// Recibe una lista de líneas y devuelve una traducción por línea: no depende de saltos de línea.
+
+static MS_TOKEN: std::sync::Mutex<Option<(String, std::time::Instant)>> = std::sync::Mutex::new(None);
+/// Pausa tras un "429 Too Many Requests" de Google, para no empeorar el bloqueo
+static GOOGLE_COOLDOWN: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+async fn ms_token(c: &reqwest::Client) -> Result<String, String> {
+    if let Some((t, at)) = MS_TOKEN.lock().unwrap().clone() {
+        if at.elapsed() < std::time::Duration::from_secs(8 * 60) {
+            return Ok(t);
+        }
+    }
+    let resp = c.get("https://edge.microsoft.com/translate/auth").send().await.map_err(|e| format!("sin conexión ({e})"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Microsoft respondió {}", resp.status()));
+    }
+    let t = resp.text().await.map_err(|e| e.to_string())?.trim().to_string();
+    if t.len() < 20 {
+        return Err("Microsoft no dio acceso".into());
+    }
+    *MS_TOKEN.lock().unwrap() = Some((t.clone(), std::time::Instant::now()));
+    Ok(t)
+}
+
+async fn microsoft(c: &reqwest::Client, qs: &[&str], target: &str) -> Result<(Vec<String>, String), String> {
+    let token = ms_token(c).await?;
+    let body: Vec<Value> = qs.iter().map(|q| serde_json::json!({ "Text": q })).collect();
+    let url = format!("https://api-edge.cognitive.microsofttranslator.com/translate?from=&to={target}&api-version=3.0");
+    let resp = c
+        .post(url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Content-Type", "application/json")
+        .body(serde_json::to_string(&body).map_err(|e| e.to_string())?)
+        .send()
+        .await
+        .map_err(|e| format!("sin conexión ({e})"))?;
+    let status = resp.status();
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    if status.as_u16() == 401 {
+        *MS_TOKEN.lock().unwrap() = None;
+    }
+    if !status.is_success() {
+        return Err(format!("Microsoft respondió {status}"));
+    }
+    let v: Value = serde_json::from_str(&text).map_err(|_| "respuesta inesperada de Microsoft".to_string())?;
+    let arr = v.as_array().ok_or("respuesta inesperada de Microsoft")?;
+    if arr.len() != qs.len() {
+        return Err("Microsoft devolvió otro número de líneas".into());
+    }
+    let mut langs: Vec<String> = vec![];
+    let out = arr
+        .iter()
+        .map(|it| {
+            if let Some(l) = it.pointer("/detectedLanguage/language").and_then(|l| l.as_str()) {
+                langs.push(l.to_string());
+            }
+            it.pointer("/translations/0/text").and_then(|t| t.as_str()).unwrap_or("").to_string()
+        })
+        .collect();
+    Ok((out, most_common(langs)))
+}
+
+fn most_common(mut langs: Vec<String>) -> String {
+    langs.sort();
+    langs
+        .chunk_by(|a, b| a == b)
+        .max_by_key(|g| g.len())
+        .and_then(|g| g.first().cloned())
+        .unwrap_or_default()
+}
+
+fn google_paused() -> bool {
+    GOOGLE_COOLDOWN.lock().unwrap().is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(15 * 60))
+}
+fn note_google_error(e: &str) {
+    if e.contains("429") {
+        *GOOGLE_COOLDOWN.lock().unwrap() = Some(std::time::Instant::now());
+    }
+}
+
 pub async fn translate_lines(lines: Vec<String>, target: String) -> Result<Translated, String> {
     let c = client()?;
     let idx: Vec<usize> = (0..lines.len()).filter(|&i| !lines[i].trim().is_empty()).collect();
     let mut result = vec![String::new(); lines.len()];
     let mut langs: Vec<String> = vec![];
-    let mut last_err = String::new();
+    let mut errors: Vec<String> = vec![];
 
-    for chunk in chunks(&lines, &idx, 1500, 60) {
-        // 1) todas juntas
-        let q = chunk.iter().map(|&i| lines[i].trim()).collect::<Vec<_>>().join("\n");
-        match single(&c, &q, &target).await {
-            Ok((text, lang)) => {
-                if !lang.is_empty() {
-                    langs.push(lang);
+    for chunk in chunks(&lines, &idx, 9000, 200) {
+        let qs: Vec<&str> = chunk.iter().map(|&i| lines[i].trim()).collect();
+        // 1) Microsoft: una petición para toda la letra
+        match microsoft(&c, &qs, &target).await {
+            Ok((tr, lang)) => {
+                langs.push(lang);
+                for (k, &i) in chunk.iter().enumerate() {
+                    result[i] = tr[k].trim().to_string();
                 }
-                let parts: Vec<&str> = text.trim_end_matches('\n').split('\n').collect();
-                if parts.len() == chunk.len() {
-                    for (k, &i) in chunk.iter().enumerate() {
-                        result[i] = parts[k].trim().to_string();
-                    }
-                    continue;
-                }
+                continue;
             }
-            Err(e) => last_err = e,
+            Err(e) => errors.push(e),
         }
-        // 2) una por q, en grupos pequeños (la URL no debe ser larga)
-        for sub in chunks(&lines, &chunk, 220, 12) {
-            let qs: Vec<&str> = sub.iter().map(|&i| lines[i].trim()).collect();
-            match multi(&c, &qs, &target).await {
-                Ok((tr, lang)) => {
-                    if !lang.is_empty() {
-                        langs.push(lang);
-                    }
-                    for (k, &i) in sub.iter().enumerate() {
-                        result[i] = tr[k].trim().to_string();
+        // 2) Google, sin insistir si nos pidió esperar
+        if google_paused() {
+            errors.push("Google pidió esperar unos minutos".into());
+            continue;
+        }
+        for sub in chunks(&lines, &chunk, 1500, 60) {
+            let q = sub.iter().map(|&i| lines[i].trim()).collect::<Vec<_>>().join("\n");
+            match single(&c, &q, &target).await {
+                Ok((text, lang)) => {
+                    langs.push(lang);
+                    let parts: Vec<&str> = text.trim_end_matches('\n').split('\n').collect();
+                    if parts.len() == sub.len() {
+                        for (k, &i) in sub.iter().enumerate() {
+                            result[i] = parts[k].trim().to_string();
+                        }
+                    } else {
+                        // si cambió el número de líneas, una consulta con una q por línea
+                        let qs: Vec<&str> = sub.iter().map(|&i| lines[i].trim()).collect();
+                        match multi(&c, &qs, &target).await {
+                            Ok((tr, _)) => {
+                                for (k, &i) in sub.iter().enumerate() {
+                                    result[i] = tr[k].trim().to_string();
+                                }
+                            }
+                            Err(e) => { note_google_error(&e); errors.push(e) }
+                        }
                     }
                 }
                 Err(e) => {
-                    last_err = e;
-                    // 3) línea por línea
-                    for &i in &sub {
-                        match single(&c, lines[i].trim(), &target).await {
-                            Ok((t, lang)) => {
-                                if !lang.is_empty() {
-                                    langs.push(lang);
-                                }
-                                result[i] = t.trim().to_string();
-                            }
-                            Err(e) => last_err = e,
-                        }
-                    }
+                    note_google_error(&e);
+                    errors.push(e);
+                    break;
                 }
             }
         }
     }
 
     if !idx.is_empty() && idx.iter().all(|&i| result[i].is_empty()) {
-        return Err(if last_err.is_empty() { "no se pudo traducir".into() } else { last_err });
+        errors.dedup();
+        return Err(if errors.is_empty() { "no se pudo traducir".into() } else { errors.join(" · ") });
     }
-    // idioma más frecuente
-    langs.sort();
-    let lang = langs
-        .chunk_by(|a, b| a == b)
-        .max_by_key(|g| g.len())
-        .and_then(|g| g.first().cloned())
-        .unwrap_or_default();
+    let lang = most_common(langs.into_iter().filter(|l| !l.is_empty()).collect());
     Ok(Translated { lang, lines: result })
 }

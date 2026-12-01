@@ -248,7 +248,7 @@ function Music() {
       <Sw k="lyricsInClosed" label="Letra en el notch cerrado" hint="La línea actual aparece mientras suena la canción" />
       <LyricsLang />
     </Group>
-    <p className="note">La traducción al español es automática (Google Traductor) y solo se pide si eliges «Español» o «Ambas»; cada canción se traduce una vez y se guarda. Si la canción ya está en español, se muestra tal cual. También puedes cambiarlo desde el botón <b>文A</b> junto a la letra en el notch.</p>
+    <p className="note">La traducción al español es automática (traductor de Microsoft, o Google si falla) y solo se pide si eliges «Español» o «Ambas»; cada canción se traduce una vez y se guarda. Si la canción ya está en español, se muestra tal cual. También puedes cambiarlo desde el botón <b>文A</b> junto a la letra en el notch.</p>
     <p className="note">Funciona con cualquier reproductor que use los controles multimedia de Windows: Spotify, Apple Music, YouTube en el navegador…</p>
   </>;
 }
@@ -578,7 +578,7 @@ function About() {
   return <div className="aboutp">
     <img src="/app-icon.png" width={72} height={72} alt="" />
     <h3>IDY Notch</h3>
-    <small>Versión 1.9.1 · Un notch vivo para Windows</small>
+    <small>Versión 1.9.2 · Un notch vivo para Windows</small>
     <Group title="Info">
       <Row label="Letras"><button className="lnk" onClick={() => openUrl("https://lrclib.net")}>LRCLIB ›</button></Row>
       <Row label="Hecho por"><span className="muted">Applexby</span></Row>
