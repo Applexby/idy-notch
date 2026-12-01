@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { getVolume, media, setVolume } from "../../lib/native";
 import { currentLine, sameLang } from "../../lib/lyrics";
 import { setSettings, useSettings } from "../../lib/settings";
-import { mediaStore, sysStore } from "../useNative";
+import { ensureTranslation, mediaStore, sysStore } from "../useNative";
 import { Art, Bars, fmtMs } from "../Notch";
 import { Ico } from "../icons";
 
@@ -62,7 +62,7 @@ function VolumeCtl() {
 }
 
 export default function MusicPage({ pos, onPage }: { pos: number; onPage: (d: number) => void }) {
-  const { m, art, lyrics, trans, transBusy } = mediaStore.use();
+  const { m, art, lyrics, trans, transBusy, transError } = mediaStore.use();
   const sys = sysStore.use();
   const s = useSettings();
   const listRef = useRef<HTMLDivElement>(null);
@@ -113,9 +113,13 @@ export default function MusicPage({ pos, onPage }: { pos: number; onPage: (d: nu
   const same = sameLang(trans);
   const showTr = s.lyricsLang !== "original" && !!trans && !same;
   const langBtn = split && (
-    <button className={`nb icon ghost lang-btn ${s.lyricsLang !== "original" ? "lit" : ""} ${transBusy ? "busy" : ""}`}
-      onClick={() => setSettings({ lyricsLang: LANG_NEXT[s.lyricsLang] })}
-      title={same && s.lyricsLang !== "original" ? "Esta canción ya está en español" : transBusy ? "Traduciendo…" : LANG_TIP[s.lyricsLang]}>
+    <button className={`nb icon ghost lang-btn ${s.lyricsLang !== "original" ? "lit" : ""} ${transBusy ? "busy" : ""} ${transError && s.lyricsLang !== "original" ? "err" : ""}`}
+      onClick={() => {
+        // si falló, el clic vuelve a intentar en vez de cambiar de modo
+        if (transError && s.lyricsLang !== "original") return ensureTranslation(true);
+        setSettings({ lyricsLang: LANG_NEXT[s.lyricsLang] });
+      }}
+      title={transError && s.lyricsLang !== "original" ? `No se pudo traducir: ${transError}. Clic para reintentar` : same && s.lyricsLang !== "original" ? "Esta canción ya está en español" : transBusy ? "Traduciendo…" : LANG_TIP[s.lyricsLang]}>
       <Ico n="translate" s={17} />
       {s.lyricsLang !== "original" && <i>{s.lyricsLang === "es" ? "ES" : "2"}</i>}
     </button>
@@ -136,8 +140,14 @@ export default function MusicPage({ pos, onPage }: { pos: number; onPage: (d: nu
           </div>
           <Seek pos={pos} dur={m.duration_ms} />
           <div className="m-ctl compact">{lyricBtn}{transport}{langBtn}</div>
+          {s.lyricsLang !== "original" && (transBusy || transError) && (
+            <button className={`tr-status ${transError ? "err" : ""}`} onClick={() => transError && ensureTranslation(true)} title={transError ?? ""}>
+              {transBusy ? "Traduciendo la letra…" : "No se pudo traducir · Reintentar"}
+            </button>
+          )}
         </div>
         <div className="sp-right lyrics scroll" ref={listRef}>
+
           {lyrics!.map((l, i) => (
             <p key={i} className={i === idx ? "on" : i < idx ? "past" : ""} onClick={() => media("seek", l.t)}>
               {showTr && s.lyricsLang === "es" ? (trans!.lines[i] || l.text || "♪") : (l.text || "♪")}

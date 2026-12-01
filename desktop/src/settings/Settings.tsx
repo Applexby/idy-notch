@@ -212,6 +212,26 @@ function Appearance() {
 
 function LyricsLang() {
   const s = useSettings();
+  const [t, setT] = useState<{ busy?: boolean; text?: string; err?: string }>({});
+  const test = async () => {
+    setT({ busy: true });
+    try {
+      const r = await invoke<{ lang: string; lines: string[] }>("translate_lines", { lines: ["I will always love you", "何度でも言うよ"], target: "es" });
+      setT({ text: r ? r.lines.join(" · ") : "(sin respuesta)" });
+    } catch (e) { setT({ err: String(e) }); }
+  };
+  return <>
+    <LyricsLangSeg />
+    {s.lyricsLang !== "original" && (
+      <Row label="Probar traducción" hint={t.busy ? "Traduciendo…" : t.err ? `No funcionó: ${t.err}` : t.text ? `«${t.text}»` : "Traduce dos frases de ejemplo"}>
+        <button className="btn small" disabled={t.busy} onClick={test}>Probar</button>
+      </Row>
+    )}
+  </>;
+}
+
+function LyricsLangSeg() {
+  const s = useSettings();
   return (
     <Row label="Idioma de la letra" hint={s.lyricsLang === "both" ? "Cada línea original con su traducción debajo" : s.lyricsLang === "es" ? "Traducida al español" : "Tal como se canta"}>
       <Seg value={s.lyricsLang} set={(v) => setSettings({ lyricsLang: v })}
@@ -558,7 +578,7 @@ function About() {
   return <div className="aboutp">
     <img src="/app-icon.png" width={72} height={72} alt="" />
     <h3>IDY Notch</h3>
-    <small>Versión 1.9.0 · Un notch vivo para Windows</small>
+    <small>Versión 1.9.1 · Un notch vivo para Windows</small>
     <Group title="Info">
       <Row label="Letras"><button className="lnk" onClick={() => openUrl("https://lrclib.net")}>LRCLIB ›</button></Row>
       <Row label="Hecho por"><span className="muted">Applexby</span></Row>

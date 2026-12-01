@@ -50,7 +50,7 @@ export function currentLine(lines: LyricLine[], ms: number) {
 export interface LyricTrans { lang: string; lines: string[] }
 const tcache = new Map<string, LyricTrans>();
 
-/** Traduce la letra (una vez por canción; se guarda para no repetir). null = no se pudo. */
+/** Traduce la letra (una vez por canción; se guarda para no repetir). Lanza un error legible si no se pudo. */
 export async function translateLyrics(key: string, lines: LyricLine[], target = "es"): Promise<LyricTrans | null> {
   const k = `idy-tr:${target}:${key}`;
   if (tcache.has(k)) return tcache.get(k)!;
@@ -59,9 +59,9 @@ export async function translateLyrics(key: string, lines: LyricLine[], target = 
     if (saved) { const v = JSON.parse(saved) as LyricTrans; tcache.set(k, v); return v; }
   } catch { /* sin almacenamiento */ }
   if (!IS_TAURI) return null;
-  try {
+  {
     const r = await invoke<LyricTrans>("translate_lines", { lines: lines.map((l) => l.text), target });
-    if (!r || r.lines.length !== lines.length) return null;
+    if (!r || r.lines.length !== lines.length) throw new Error("respuesta incompleta");
     tcache.set(k, r);
     try {
       // guarda las últimas ~60 canciones
@@ -72,8 +72,6 @@ export async function translateLyrics(key: string, lines: LyricLine[], target = 
       localStorage.setItem(k, JSON.stringify(r));
     } catch { /* sin almacenamiento */ }
     return r;
-  } catch {
-    return null;
   }
 }
 

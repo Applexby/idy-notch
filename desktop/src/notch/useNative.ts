@@ -6,8 +6,8 @@ import { getSettings } from "../lib/settings";
 
 const EMPTY: MediaState = { has_session: false, title: "", artist: "", album: "", app: "", playing: false, position_ms: 0, duration_ms: 0 };
 
-export const mediaStore = createStore<{ m: MediaState; at: number; art: string | null; lyrics: LyricLine[] | null; tint: string | null; trans: LyricTrans | null; transBusy: boolean }>({
-  m: EMPTY, at: Date.now(), art: null, lyrics: null, tint: null, trans: null, transBusy: false,
+export const mediaStore = createStore<{ m: MediaState; at: number; art: string | null; lyrics: LyricLine[] | null; tint: string | null; trans: LyricTrans | null; transBusy: boolean; transError: string | null }>({
+  m: EMPTY, at: Date.now(), art: null, lyrics: null, tint: null, trans: null, transBusy: false, transError: null,
 });
 
 /** Color predominante (y con algo de saturación) de la carátula */
@@ -41,7 +41,7 @@ on<MediaState>("media", (m) => {
   const key = `${m.title}|${m.artist}`;
   if (m.title && key !== lastKey) {
     lastKey = key;
-    mediaStore.set({ lyrics: null, trans: null });
+    mediaStore.set({ lyrics: null, trans: null, transError: null });
     if (getSettings().showLyrics && (IS_TAURI || !location.search.includes("mock"))) fetchLyrics(m.title, m.artist, m.album, m.duration_ms).then((l) => {
       if (lastKey !== key) return;
       mediaStore.set({ lyrics: l });
@@ -56,15 +56,15 @@ on<string | null>("media-art", (art) => {
 });
 
 /** Traduce la letra actual si el ajuste lo pide (solo entonces se llama al traductor) */
-export function ensureTranslation() {
-  const { lyrics, trans, transBusy } = mediaStore.get();
+export function ensureTranslation(retry = false) {
+  const { lyrics, trans, transBusy, transError } = mediaStore.get();
   if (getSettings().lyricsLang === "original" || !lyrics?.length || trans || transBusy) return;
+  if (transError && !retry) return; // no insistir solo; se reintenta al pulsar el botón
   const key = lastKey;
-  mediaStore.set({ transBusy: true });
-  translateLyrics(key, lyrics).then((t) => {
-    if (lastKey === key) mediaStore.set({ trans: t, transBusy: false });
-    else mediaStore.set({ transBusy: false });
-  });
+  mediaStore.set({ transBusy: true, transError: null });
+  translateLyrics(key, lyrics)
+    .then((t) => { if (lastKey === key) mediaStore.set({ trans: t, transBusy: false }); else mediaStore.set({ transBusy: false }); })
+    .catch((e) => mediaStore.set({ transBusy: false, transError: lastKey === key ? String(e?.message ?? e) : null }));
 }
 
 /** Posición interpolada entre actualizaciones (en ms) */
