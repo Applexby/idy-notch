@@ -16,6 +16,7 @@ export interface Settings {
   showLyrics: boolean;
   lyricsActive: boolean; // el botón de letra en la página de Música
   lyricsInClosed: boolean;
+  lyricsLang: "original" | "es" | "both"; // letra original, traducida al español o ambas
   todoRemindStart: boolean;
   todoRemindEnd: boolean;
   snoozeMin: 5 | 10 | 15;
@@ -39,7 +40,7 @@ export interface Settings {
 export const DEFAULTS: Settings = {
   size: "auto", minimal: false, mascot: true, sounds: true, hideFullscreen: true, dodgeMaximized: true, monitor: null,
   openOn: "hover", pageIcons: true, animSpeed: "normal",
-  showLyrics: true, lyricsActive: false, lyricsInClosed: true,
+  showLyrics: true, lyricsActive: false, lyricsInClosed: true, lyricsLang: "original",
   todoRemindStart: true, todoRemindEnd: true, snoozeMin: 10,
   focusMin: 25, shortMin: 5, longMin: 15, autoBreak: false,
   shelfStartEmpty: false, hudCharging: true, hudHeadphones: true,

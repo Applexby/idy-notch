@@ -1,3 +1,4 @@
+import { invoke, IS_TAURI } from "./native";
 // Letras sincronizadas desde LRCLIB (base de datos comunitaria y gratuita)
 export interface LyricLine { t: number; text: string }
 
@@ -44,3 +45,37 @@ export function currentLine(lines: LyricLine[], ms: number) {
   for (let k = 0; k < lines.length; k++) { if (lines[k].t <= ms + 250) i = k; else break; }
   return i;
 }
+
+// ───────── Traducción al español ─────────
+export interface LyricTrans { lang: string; lines: string[] }
+const tcache = new Map<string, LyricTrans>();
+
+/** Traduce la letra (una vez por canción; se guarda para no repetir). null = no se pudo. */
+export async function translateLyrics(key: string, lines: LyricLine[], target = "es"): Promise<LyricTrans | null> {
+  const k = `idy-tr:${target}:${key}`;
+  if (tcache.has(k)) return tcache.get(k)!;
+  try {
+    const saved = localStorage.getItem(k);
+    if (saved) { const v = JSON.parse(saved) as LyricTrans; tcache.set(k, v); return v; }
+  } catch { /* sin almacenamiento */ }
+  if (!IS_TAURI) return null;
+  try {
+    const r = await invoke<LyricTrans>("translate_lines", { lines: lines.map((l) => l.text), target });
+    if (!r || r.lines.length !== lines.length) return null;
+    tcache.set(k, r);
+    try {
+      // guarda las últimas ~60 canciones
+      const idx = JSON.parse(localStorage.getItem("idy-tr-index") || "[]") as string[];
+      const next = [k, ...idx.filter((x) => x !== k)];
+      next.slice(60).forEach((x) => localStorage.removeItem(x));
+      localStorage.setItem("idy-tr-index", JSON.stringify(next.slice(0, 60)));
+      localStorage.setItem(k, JSON.stringify(r));
+    } catch { /* sin almacenamiento */ }
+    return r;
+  } catch {
+    return null;
+  }
+}
+
+/** Misma lengua que la traducción (no hace falta mostrarla) */
+export const sameLang = (t: LyricTrans | null, target = "es") => !!t && t.lang.toLowerCase().startsWith(target);

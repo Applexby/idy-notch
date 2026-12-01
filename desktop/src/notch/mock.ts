@@ -18,6 +18,14 @@ export function installMock() {
   run(scenario);
 
   function run(sc: string) {
+    if (sc === "open-lyrics-tr") {
+      mockEmit("media", song); mediaStore.set({ art: ART });
+      localStorage.setItem("idy-settings", JSON.stringify({ lyricsActive: true, lyricsLang: "both" }));
+      setTimeout(() => mediaStore.set({ lyrics: [
+        { t: 60000, text: "夏の光を折りたたんで" }, { t: 66000, text: "紙の鳥にした" }, { t: 72000, text: "空へ放したんだ" },
+        { t: 78000, text: "海のそばで君に会うために" }, { t: 84000, text: "" }, { t: 90000, text: "連れていってくれる" },
+      ], trans: { lang: "ja", lines: ["Doblamos la luz del verano", "y la hicimos pájaro de papel", "la soltamos al cielo", "para encontrarte junto al mar", "", "nos lleva lejos"] } }), 300);
+    }
     if (["music", "lyrics", "open", "open-lyrics"].includes(sc)) {
       mockEmit("media", song);
       mediaStore.set({ art: ART });

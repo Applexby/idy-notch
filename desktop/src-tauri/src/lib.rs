@@ -6,6 +6,7 @@
 mod media;
 mod system;
 mod voice;
+mod translate;
 #[cfg(windows)]
 mod droptarget;
 
@@ -89,6 +90,12 @@ async fn save_text_card(app: AppHandle, text: String) -> Result<String, String> 
     let path = dir.join(name);
     std::fs::write(&path, text.as_bytes()).map_err(|e| e.to_string())?;
     Ok(path.to_string_lossy().into_owned())
+}
+
+/// Traduce las líneas de una letra (para mostrarla en español)
+#[tauri::command]
+async fn translate_lines(lines: Vec<String>, target: String) -> Result<translate::Translated, String> {
+    translate::translate_lines(lines, target).await
 }
 
 /// Archivos copiados en el Explorador, para pegarlos en el Estante
@@ -334,7 +341,8 @@ pub fn run() {
             voice_stop,
             voice_cancel,
             voice_mics,
-            voice_test
+            voice_test,
+            translate_lines
         ])
         .setup(move |app| {
             let handle = app.handle().clone();

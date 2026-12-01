@@ -444,3 +444,11 @@ button.note-card:hover { background: #18181b; transform: translateY(-1px); }
 .v-level i { width: 3.5px; height: 100%; border-radius: 3px; background: #ff453a; transform-origin: center; transition: transform .08s linear; }
 .v-spin { width: 18px; height: 18px; border-radius: 50%; border: 2.4px solid var(--chip-2); border-top-color: #ff9f0a; flex: none; animation: v-rot .8s linear infinite; }
 @keyframes v-rot { to { transform: rotate(360deg); } }
+
+/* Letra traducida */
+.lyrics p .tr { display: block; margin-top: 2px; font-size: 12px; font-weight: 550; opacity: .72; }
+.lyrics p.on .tr { opacity: .85; }
+.lang-btn { position: relative; }
+.lang-btn i { position: absolute; right: 0; bottom: 1px; font-size: 7px; line-height: 1; font-weight: 800; font-style: normal; padding: 1.5px 2.5px; border-radius: 3px; background: #fff; color: #000; }
+.lang-btn.busy svg { animation: tr-pulse 1s ease-in-out infinite; }
+@keyframes tr-pulse { 50% { opacity: .35; } }

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { getVolume, media, setVolume } from "../../lib/native";
-import { currentLine } from "../../lib/lyrics";
+import { currentLine, sameLang } from "../../lib/lyrics";
 import { setSettings, useSettings } from "../../lib/settings";
 import { mediaStore, sysStore } from "../useNative";
 import { Art, Bars, fmtMs } from "../Notch";
@@ -62,7 +62,7 @@ function VolumeCtl() {
 }
 
 export default function MusicPage({ pos, onPage }: { pos: number; onPage: (d: number) => void }) {
-  const { m, art, lyrics } = mediaStore.use();
+  const { m, art, lyrics, trans, transBusy } = mediaStore.use();
   const sys = sysStore.use();
   const s = useSettings();
   const listRef = useRef<HTMLDivElement>(null);
@@ -107,6 +107,19 @@ export default function MusicPage({ pos, onPage }: { pos: number; onPage: (d: nu
       onClick={() => setSettings({ lyricsActive: !s.lyricsActive })}
       title={s.lyricsActive ? "Ocultar letra" : hasLyrics ? "Mostrar letra" : "Sin letra sincronizada"}><Ico n="lyrics" s={18} /></button>
   );
+  // Idioma de la letra: original → español → ambas
+  const LANG_NEXT = { original: "es", es: "both", both: "original" } as const;
+  const LANG_TIP = { original: "Letra original · clic para ver en español", es: "En español · clic para ver ambas", both: "Original y español · clic para volver al original" };
+  const same = sameLang(trans);
+  const showTr = s.lyricsLang !== "original" && !!trans && !same;
+  const langBtn = split && (
+    <button className={`nb icon ghost lang-btn ${s.lyricsLang !== "original" ? "lit" : ""} ${transBusy ? "busy" : ""}`}
+      onClick={() => setSettings({ lyricsLang: LANG_NEXT[s.lyricsLang] })}
+      title={same && s.lyricsLang !== "original" ? "Esta canción ya está en español" : transBusy ? "Traduciendo…" : LANG_TIP[s.lyricsLang]}>
+      <Ico n="translate" s={17} />
+      {s.lyricsLang !== "original" && <i>{s.lyricsLang === "es" ? "ES" : "2"}</i>}
+    </button>
+  );
   const transport = <>
     <button className="nb icon ghost" onClick={() => media("prev")} aria-label="Anterior"><Ico n="rew" s={20} fill /></button>
     <button className="nb icon ghost big-play" onClick={() => media("toggle")} aria-label={m.playing ? "Pausa" : "Reproducir"}><Ico n={m.playing ? "pause" : "play"} s={24} fill /></button>
@@ -122,11 +135,14 @@ export default function MusicPage({ pos, onPage }: { pos: number; onPage: (d: nu
             <div className="m-titles"><strong title={m.title}>{m.title}</strong><small title={subtitle}>{subtitle}</small></div>
           </div>
           <Seek pos={pos} dur={m.duration_ms} />
-          <div className="m-ctl compact">{lyricBtn}{transport}</div>
+          <div className="m-ctl compact">{lyricBtn}{transport}{langBtn}</div>
         </div>
         <div className="sp-right lyrics scroll" ref={listRef}>
           {lyrics!.map((l, i) => (
-            <p key={i} className={i === idx ? "on" : i < idx ? "past" : ""} onClick={() => media("seek", l.t)}>{l.text || "♪"}</p>
+            <p key={i} className={i === idx ? "on" : i < idx ? "past" : ""} onClick={() => media("seek", l.t)}>
+              {showTr && s.lyricsLang === "es" ? (trans!.lines[i] || l.text || "♪") : (l.text || "♪")}
+              {showTr && s.lyricsLang === "both" && trans!.lines[i] && <small className="tr">{trans!.lines[i]}</small>}
+            </p>
           ))}
         </div>
       </div>

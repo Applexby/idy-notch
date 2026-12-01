@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { IS_TAURI, on, type Bt, type MediaState, type Power } from "../lib/native";
 import { createStore } from "../lib/store";
-import { fetchLyrics, type LyricLine } from "../lib/lyrics";
+import { fetchLyrics, translateLyrics, type LyricLine, type LyricTrans } from "../lib/lyrics";
 import { getSettings } from "../lib/settings";
 
 const EMPTY: MediaState = { has_session: false, title: "", artist: "", album: "", app: "", playing: false, position_ms: 0, duration_ms: 0 };
 
-export const mediaStore = createStore<{ m: MediaState; at: number; art: string | null; lyrics: LyricLine[] | null; tint: string | null }>({
-  m: EMPTY, at: Date.now(), art: null, lyrics: null, tint: null,
+export const mediaStore = createStore<{ m: MediaState; at: number; art: string | null; lyrics: LyricLine[] | null; tint: string | null; trans: LyricTrans | null; transBusy: boolean }>({
+  m: EMPTY, at: Date.now(), art: null, lyrics: null, tint: null, trans: null, transBusy: false,
 });
 
 /** Color predominante (y con algo de saturación) de la carátula */
@@ -41,9 +41,11 @@ on<MediaState>("media", (m) => {
   const key = `${m.title}|${m.artist}`;
   if (m.title && key !== lastKey) {
     lastKey = key;
-    mediaStore.set({ lyrics: null });
+    mediaStore.set({ lyrics: null, trans: null });
     if (getSettings().showLyrics && (IS_TAURI || !location.search.includes("mock"))) fetchLyrics(m.title, m.artist, m.album, m.duration_ms).then((l) => {
-      if (lastKey === key) mediaStore.set({ lyrics: l });
+      if (lastKey !== key) return;
+      mediaStore.set({ lyrics: l });
+      ensureTranslation();
     });
   }
 });
@@ -52,6 +54,18 @@ on<string | null>("media-art", (art) => {
   if (art) dominantColor(art).then((tint) => mediaStore.get().art === art && mediaStore.set({ tint }));
   else mediaStore.set({ tint: null });
 });
+
+/** Traduce la letra actual si el ajuste lo pide (solo entonces se llama al traductor) */
+export function ensureTranslation() {
+  const { lyrics, trans, transBusy } = mediaStore.get();
+  if (getSettings().lyricsLang === "original" || !lyrics?.length || trans || transBusy) return;
+  const key = lastKey;
+  mediaStore.set({ transBusy: true });
+  translateLyrics(key, lyrics).then((t) => {
+    if (lastKey === key) mediaStore.set({ trans: t, transBusy: false });
+    else mediaStore.set({ transBusy: false });
+  });
+}
 
 /** Posición interpolada entre actualizaciones (en ms) */
 export function usePosition(fps = 4) {

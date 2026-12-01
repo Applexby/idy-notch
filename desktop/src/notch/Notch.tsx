@@ -7,9 +7,9 @@ import { addPaths, addText, shelf } from "../lib/shelf";
 import { alarm as alarmSound, chime } from "../lib/sound";
 import { createFromPhrase, dueEvents, snoozeReminder, snoozeTask, useSync, type AlarmEvent } from "../lib/sync";
 import { describe, parsePhrase } from "@shared/parse";
-import { currentLine } from "../lib/lyrics";
+import { currentLine, sameLang } from "../lib/lyrics";
 import { BASE_W, placeWindow, type Placement } from "../lib/window";
-import { mediaStore, sysStore, usePosition, useSystemHuds } from "./useNative";
+import { mediaStore, sysStore, usePosition, useSystemHuds, ensureTranslation } from "./useNative";
 import { Ico, PAGE_ICON } from "./icons";
 import Llama, { type Mood } from "./Llama";
 import MusicPage from "./pages/Music";
@@ -266,7 +266,10 @@ export default function Notch() {
   // ── ¿Qué muestra el notch cerrado? ──
   const playing = med.m.has_session && med.m.playing;
   const lyricIdx = med.lyrics ? currentLine(med.lyrics, pos) : -1;
-  const lyricText = lyricIdx >= 0 ? med.lyrics![lyricIdx].text : "";
+  // con traducción activa, el notch cerrado muestra la línea en español
+  const trLine = s.lyricsLang !== "original" && med.trans && !sameLang(med.trans) && lyricIdx >= 0 ? med.trans.lines[lyricIdx] : "";
+  const lyricText = lyricIdx >= 0 ? trLine || med.lyrics![lyricIdx].text : "";
+  useEffect(() => { ensureTranslation(); }, [s.lyricsLang, med.lyrics]);
   const focusOn = f.running;
   const hidden = userHidden || (s.hideFullscreen && sys.fullscreen && !current);
 
