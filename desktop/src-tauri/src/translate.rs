@@ -1,13 +1,18 @@
-//! Traducción automática de letras (servicios públicos de Google Translate, sin clave).
+//! Traducción automática de letras, sin claves ni cuentas.
 //! Se llama solo cuando eliges ver la letra traducida; el resultado se guarda en caché en la app.
 //!
-//! Se prueba primero Microsoft y, si falla, Google:
-//!  1. Traductor de Microsoft Edge: toda la letra en una sola petición, una traducción por línea.
-//!  2. Google (translate_a/single y translate_a/t), con pausa de 15 min si responde 429.
-//! Si algo falla en un trozo, se sigue con el resto: es mejor una letra casi completa que nada.
+//! Los traductores gratuitos a veces limitan o cambian, así que se prueban varios en orden
+//! y para cada trozo de la letra gana el primero que responda bien:
+//!   1. Bing Translator (Microsoft)
+//!   2. Google Translate (translate_a/single)
+//!   3. Google Translate (cliente de diccionario, una consulta por línea)
+//!   4. Lingva (servidores públicos que consultan Google desde otra conexión)
+//! Si un servicio responde 429 (demasiadas consultas), se deja descansar 15 minutos.
 
 use serde::Serialize;
 use serde_json::Value;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 #[derive(Serialize)]
 pub struct Translated {
@@ -17,56 +22,146 @@ pub struct Translated {
     pub lines: Vec<String>,
 }
 
-const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
+const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
 
 fn client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .user_agent(UA)
-        .timeout(std::time::Duration::from_secs(12))
+        .cookie_store(true)
+        .timeout(Duration::from_secs(12))
         .build()
         .map_err(|e| e.to_string())
 }
 
-async fn get_json(req: reqwest::RequestBuilder) -> Result<Value, String> {
-    let resp = req.send().await.map_err(|e| format!("sin conexión ({e})"))?;
+// ───────── descansos tras 429 ─────────
+static PAUSED: Mutex<Vec<(&'static str, Instant)>> = Mutex::new(Vec::new());
+fn paused(name: &str) -> bool {
+    PAUSED.lock().unwrap().iter().any(|(n, t)| *n == name && t.elapsed() < Duration::from_secs(15 * 60))
+}
+fn note_error(name: &'static str, e: &str) {
+    if e.contains("429") {
+        let mut p = PAUSED.lock().unwrap();
+        p.retain(|(n, _)| *n != name);
+        p.push((name, Instant::now()));
+    }
+}
+
+async fn send_text(req: reqwest::RequestBuilder, who: &str) -> Result<String, String> {
+    let resp = req.send().await.map_err(|_| format!("{who}: sin conexión"))?;
     let status = resp.status();
     let body = resp.text().await.map_err(|e| e.to_string())?;
     if !status.is_success() {
-        return Err(format!("el traductor respondió {status}"));
+        return Err(format!("{who} respondió {}", status.as_u16()));
     }
-    serde_json::from_str(&body).map_err(|_| "respuesta inesperada del traductor".to_string())
+    Ok(body)
 }
 
-/// Camino 1: varias líneas unidas con salto de línea. Devuelve (texto, idioma).
-async fn single(c: &reqwest::Client, q: &str, target: &str) -> Result<(String, String), String> {
+fn form(pairs: &[(&str, &str)]) -> String {
+    let mut s = url::form_urlencoded::Serializer::new(String::new());
+    for (k, v) in pairs {
+        s.append_pair(k, v);
+    }
+    s.finish()
+}
+
+/// Separa el texto traducido en tantas líneas como se enviaron (o falla si no cuadra)
+fn split_lines(text: &str, n: usize) -> Result<Vec<String>, String> {
+    let parts: Vec<String> = text.trim_end_matches('\n').split('\n').map(|p| p.trim().to_string()).collect();
+    if parts.len() == n {
+        Ok(parts)
+    } else {
+        Err("las líneas no cuadraron".into())
+    }
+}
+
+// ───────── 1. Bing ─────────
+struct BingSession {
+    ig: String,
+    iid: String,
+    key: String,
+    token: String,
+    at: Instant,
+}
+static BING: Mutex<Option<BingSession>> = Mutex::new(None);
+
+fn grab<'a>(html: &'a str, start: &str, end: char) -> Option<&'a str> {
+    let i = html.find(start)? + start.len();
+    let rest = &html[i..];
+    let j = rest.find(end)?;
+    Some(&rest[..j])
+}
+
+async fn bing_session(c: &reqwest::Client) -> Result<(String, String, String, String), String> {
+    if let Some(s) = BING.lock().unwrap().as_ref() {
+        if s.at.elapsed() < Duration::from_secs(20 * 60) {
+            return Ok((s.ig.clone(), s.iid.clone(), s.key.clone(), s.token.clone()));
+        }
+    }
+    let html = send_text(c.get("https://www.bing.com/translator"), "Bing").await?;
+    let ig = grab(&html, "IG:\"", '"').ok_or("Bing: no dio sesión")?.to_string();
+    let iid = grab(&html, "data-iid=\"", '"').unwrap_or("translator.5028").to_string();
+    let params = grab(&html, "params_AbusePreventionHelper = [", ']').ok_or("Bing: no dio sesión")?;
+    let mut it = params.splitn(3, ',');
+    let key = it.next().unwrap_or("").trim().to_string();
+    let token = it.next().unwrap_or("").trim().trim_matches('"').to_string();
+    if key.is_empty() || token.is_empty() {
+        return Err("Bing: no dio sesión".into());
+    }
+    *BING.lock().unwrap() = Some(BingSession { ig: ig.clone(), iid: iid.clone(), key: key.clone(), token: token.clone(), at: Instant::now() });
+    Ok((ig, iid, key, token))
+}
+
+async fn bing(c: &reqwest::Client, qs: &[&str], target: &str) -> Result<(Vec<String>, String), String> {
+    let (ig, iid, key, token) = bing_session(c).await?;
+    let text = qs.join("\n");
+    let url = format!("https://www.bing.com/ttranslatev3?isVertical=1&IG={ig}&IID={iid}");
+    let body = send_text(
+        c.post(url)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .header("Referer", "https://www.bing.com/translator")
+            .body(form(&[("fromLang", "auto-detect"), ("to", target), ("text", &text), ("token", &token), ("key", &key)])),
+        "Bing",
+    )
+    .await?;
+    let v: Value = serde_json::from_str(&body).map_err(|_| "Bing: respuesta inesperada")?;
+    let Some(first) = v.as_array().and_then(|a| a.first()) else {
+        *BING.lock().unwrap() = None; // sesión vencida: se pide otra la próxima vez
+        return Err("Bing: sesión rechazada".into());
+    };
+    let out = first.pointer("/translations/0/text").and_then(|t| t.as_str()).ok_or("Bing: sin texto")?;
+    let lang = first.pointer("/detectedLanguage/language").and_then(|t| t.as_str()).unwrap_or("").to_string();
+    Ok((split_lines(out, qs.len())?, lang))
+}
+
+// ───────── 2. Google (single) ─────────
+async fn google(c: &reqwest::Client, qs: &[&str], target: &str) -> Result<(Vec<String>, String), String> {
     let url = format!("https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={target}&dt=t&ie=UTF-8&oe=UTF-8");
-    let body = url::form_urlencoded::Serializer::new(String::new()).append_pair("q", q).finish();
-    let req = c.post(url).header("Content-Type", "application/x-www-form-urlencoded;charset=utf-8").body(body);
-    let v = get_json(req).await?;
+    let q = qs.join("\n");
+    let body = send_text(
+        c.post(url).header("Content-Type", "application/x-www-form-urlencoded;charset=utf-8").body(form(&[("q", &q)])),
+        "Google",
+    )
+    .await?;
+    let v: Value = serde_json::from_str(&body).map_err(|_| "Google: respuesta inesperada")?;
     let mut out = String::new();
-    if let Some(segs) = v.get(0).and_then(|s| s.as_array()) {
-        for seg in segs {
-            if let Some(t) = seg.get(0).and_then(|t| t.as_str()) {
-                out.push_str(t);
-            }
+    for seg in v.get(0).and_then(|s| s.as_array()).into_iter().flatten() {
+        if let Some(t) = seg.get(0).and_then(|t| t.as_str()) {
+            out.push_str(t);
         }
     }
     let lang = v.get(2).and_then(|l| l.as_str()).unwrap_or("").to_string();
-    if out.trim().is_empty() {
-        return Err("el traductor no devolvió texto".into());
-    }
-    Ok((out, lang))
+    Ok((split_lines(&out, qs.len())?, lang))
 }
 
-/// Camino 2: una traducción por cada q. Devuelve (traducciones, idioma).
-async fn multi(c: &reqwest::Client, qs: &[&str], target: &str) -> Result<(Vec<String>, String), String> {
-    let mut params: Vec<(&str, &str)> = vec![("client", "gtx"), ("sl", "auto"), ("tl", target)];
+// ───────── 3. Google (diccionario, una q por línea) ─────────
+async fn google_dict(c: &reqwest::Client, qs: &[&str], target: &str) -> Result<(Vec<String>, String), String> {
+    let mut params: Vec<(&str, &str)> = vec![("client", "dict-chrome-ex"), ("sl", "auto"), ("tl", target)];
     for q in qs {
         params.push(("q", q));
     }
-    let url = reqwest::Url::parse_with_params("https://translate.googleapis.com/translate_a/t", &params).map_err(|e| e.to_string())?;
-    let v = get_json(c.get(url)).await?;
-    // Formatos posibles: "texto" | ["texto","en"] | [["texto","en"], …] | ["t1","t2"]
+    let url = reqwest::Url::parse_with_params("https://clients5.google.com/translate_a/t", &params).map_err(|e| e.to_string())?;
+    let body = send_text(c.get(url), "Google").await?;
+    let v: Value = serde_json::from_str(&body).map_err(|_| "Google: respuesta inesperada")?;
     let pick = |x: &Value| -> (String, String) {
         match x {
             Value::String(s) => (s.clone(), String::new()),
@@ -82,19 +177,40 @@ async fn multi(c: &reqwest::Client, qs: &[&str], target: &str) -> Result<(Vec<St
         other => vec![pick(other)],
     };
     if items.len() != qs.len() {
-        return Err("el traductor devolvió otro número de líneas".into());
+        return Err("Google: las líneas no cuadraron".into());
     }
     let lang = items.iter().map(|i| i.1.clone()).find(|l| !l.is_empty()).unwrap_or_default();
-    Ok((items.into_iter().map(|i| i.0).collect(), lang))
+    Ok((items.into_iter().map(|i| i.0.trim().to_string()).collect(), lang))
 }
 
-fn chunks(lines: &[String], idx: &[usize], max_chars: usize, max_lines: usize) -> Vec<Vec<usize>> {
+// ───────── 4. Lingva ─────────
+async fn lingva(c: &reqwest::Client, qs: &[&str], target: &str) -> Result<(Vec<String>, String), String> {
+    let q = qs.join("\n");
+    let enc: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect::<String>().replace('+', "%20");
+    let mut last = String::from("Lingva: sin respuesta");
+    for host in ["https://lingva.ml", "https://lingva.lunar.icu", "https://translate.plausibility.cloud"] {
+        let url = format!("{host}/api/v1/auto/{target}/{enc}");
+        match send_text(c.get(url), "Lingva").await {
+            Ok(body) => {
+                let Ok(v) = serde_json::from_str::<Value>(&body) else { continue };
+                if let Some(t) = v.get("translation").and_then(|t| t.as_str()) {
+                    let lang = v.pointer("/info/detectedSource").and_then(|l| l.as_str()).unwrap_or("").to_string();
+                    return Ok((split_lines(t, qs.len())?, lang));
+                }
+            }
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+fn chunks(lines: &[String], idx: &[usize], max_chars: usize) -> Vec<Vec<usize>> {
     let mut out: Vec<Vec<usize>> = vec![];
     let mut cur: Vec<usize> = vec![];
     let mut len = 0;
     for &i in idx {
         let l = lines[i].trim().chars().count() + 1;
-        if !cur.is_empty() && (len + l > max_chars || cur.len() >= max_lines) {
+        if !cur.is_empty() && (len + l > max_chars || cur.len() >= 40) {
             out.push(std::mem::take(&mut cur));
             len = 0;
         }
@@ -107,70 +223,8 @@ fn chunks(lines: &[String], idx: &[usize], max_chars: usize, max_lines: usize) -
     out
 }
 
-// ───────── Microsoft (traductor gratuito de Edge) ─────────
-// Recibe una lista de líneas y devuelve una traducción por línea: no depende de saltos de línea.
-
-static MS_TOKEN: std::sync::Mutex<Option<(String, std::time::Instant)>> = std::sync::Mutex::new(None);
-/// Pausa tras un "429 Too Many Requests" de Google, para no empeorar el bloqueo
-static GOOGLE_COOLDOWN: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-
-async fn ms_token(c: &reqwest::Client) -> Result<String, String> {
-    if let Some((t, at)) = MS_TOKEN.lock().unwrap().clone() {
-        if at.elapsed() < std::time::Duration::from_secs(8 * 60) {
-            return Ok(t);
-        }
-    }
-    let resp = c.get("https://edge.microsoft.com/translate/auth").send().await.map_err(|e| format!("sin conexión ({e})"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Microsoft respondió {}", resp.status()));
-    }
-    let t = resp.text().await.map_err(|e| e.to_string())?.trim().to_string();
-    if t.len() < 20 {
-        return Err("Microsoft no dio acceso".into());
-    }
-    *MS_TOKEN.lock().unwrap() = Some((t.clone(), std::time::Instant::now()));
-    Ok(t)
-}
-
-async fn microsoft(c: &reqwest::Client, qs: &[&str], target: &str) -> Result<(Vec<String>, String), String> {
-    let token = ms_token(c).await?;
-    let body: Vec<Value> = qs.iter().map(|q| serde_json::json!({ "Text": q })).collect();
-    let url = format!("https://api-edge.cognitive.microsofttranslator.com/translate?from=&to={target}&api-version=3.0");
-    let resp = c
-        .post(url)
-        .header("Authorization", format!("Bearer {token}"))
-        .header("Content-Type", "application/json")
-        .body(serde_json::to_string(&body).map_err(|e| e.to_string())?)
-        .send()
-        .await
-        .map_err(|e| format!("sin conexión ({e})"))?;
-    let status = resp.status();
-    let text = resp.text().await.map_err(|e| e.to_string())?;
-    if status.as_u16() == 401 {
-        *MS_TOKEN.lock().unwrap() = None;
-    }
-    if !status.is_success() {
-        return Err(format!("Microsoft respondió {status}"));
-    }
-    let v: Value = serde_json::from_str(&text).map_err(|_| "respuesta inesperada de Microsoft".to_string())?;
-    let arr = v.as_array().ok_or("respuesta inesperada de Microsoft")?;
-    if arr.len() != qs.len() {
-        return Err("Microsoft devolvió otro número de líneas".into());
-    }
-    let mut langs: Vec<String> = vec![];
-    let out = arr
-        .iter()
-        .map(|it| {
-            if let Some(l) = it.pointer("/detectedLanguage/language").and_then(|l| l.as_str()) {
-                langs.push(l.to_string());
-            }
-            it.pointer("/translations/0/text").and_then(|t| t.as_str()).unwrap_or("").to_string()
-        })
-        .collect();
-    Ok((out, most_common(langs)))
-}
-
 fn most_common(mut langs: Vec<String>) -> String {
+    langs.retain(|l| !l.is_empty());
     langs.sort();
     langs
         .chunk_by(|a, b| a == b)
@@ -179,13 +233,20 @@ fn most_common(mut langs: Vec<String>) -> String {
         .unwrap_or_default()
 }
 
-fn google_paused() -> bool {
-    GOOGLE_COOLDOWN.lock().unwrap().is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(15 * 60))
-}
-fn note_google_error(e: &str) {
-    if e.contains("429") {
-        *GOOGLE_COOLDOWN.lock().unwrap() = Some(std::time::Instant::now());
+async fn try_provider(name: &'static str, c: &reqwest::Client, qs: &[&str], target: &str) -> Result<(Vec<String>, String), String> {
+    if paused(name) {
+        return Err(format!("{name} pidió esperar unos minutos"));
     }
+    let r = match name {
+        "Bing" => bing(c, qs, target).await,
+        "Google" => google(c, qs, target).await,
+        "Google 2" => google_dict(c, qs, target).await,
+        _ => lingva(c, qs, target).await,
+    };
+    if let Err(e) = &r {
+        note_error(name, e);
+    }
+    r
 }
 
 pub async fn translate_lines(lines: Vec<String>, target: String) -> Result<Translated, String> {
@@ -194,54 +255,31 @@ pub async fn translate_lines(lines: Vec<String>, target: String) -> Result<Trans
     let mut result = vec![String::new(); lines.len()];
     let mut langs: Vec<String> = vec![];
     let mut errors: Vec<String> = vec![];
+    // el que funcionó con el trozo anterior va primero en el siguiente
+    let mut order: Vec<&'static str> = vec!["Bing", "Google", "Google 2", "Lingva"];
 
-    for chunk in chunks(&lines, &idx, 9000, 200) {
+    // trozos de ~900 caracteres (límite de Bing y URLs razonables para los demás)
+    for chunk in chunks(&lines, &idx, 900) {
         let qs: Vec<&str> = chunk.iter().map(|&i| lines[i].trim()).collect();
-        // 1) Microsoft: una petición para toda la letra
-        match microsoft(&c, &qs, &target).await {
-            Ok((tr, lang)) => {
-                langs.push(lang);
-                for (k, &i) in chunk.iter().enumerate() {
-                    result[i] = tr[k].trim().to_string();
-                }
-                continue;
-            }
-            Err(e) => errors.push(e),
-        }
-        // 2) Google, sin insistir si nos pidió esperar
-        if google_paused() {
-            errors.push("Google pidió esperar unos minutos".into());
-            continue;
-        }
-        for sub in chunks(&lines, &chunk, 1500, 60) {
-            let q = sub.iter().map(|&i| lines[i].trim()).collect::<Vec<_>>().join("\n");
-            match single(&c, &q, &target).await {
-                Ok((text, lang)) => {
+        let mut done = false;
+        for k in 0..order.len() {
+            let name = order[k];
+            match try_provider(name, &c, &qs, &target).await {
+                Ok((tr, lang)) => {
                     langs.push(lang);
-                    let parts: Vec<&str> = text.trim_end_matches('\n').split('\n').collect();
-                    if parts.len() == sub.len() {
-                        for (k, &i) in sub.iter().enumerate() {
-                            result[i] = parts[k].trim().to_string();
-                        }
-                    } else {
-                        // si cambió el número de líneas, una consulta con una q por línea
-                        let qs: Vec<&str> = sub.iter().map(|&i| lines[i].trim()).collect();
-                        match multi(&c, &qs, &target).await {
-                            Ok((tr, _)) => {
-                                for (k, &i) in sub.iter().enumerate() {
-                                    result[i] = tr[k].trim().to_string();
-                                }
-                            }
-                            Err(e) => { note_google_error(&e); errors.push(e) }
-                        }
+                    for (j, &i) in chunk.iter().enumerate() {
+                        result[i] = tr[j].clone();
                     }
-                }
-                Err(e) => {
-                    note_google_error(&e);
-                    errors.push(e);
+                    order.remove(k);
+                    order.insert(0, name);
+                    done = true;
                     break;
                 }
+                Err(e) => errors.push(e),
             }
+        }
+        if !done && errors.iter().all(|e| e.contains("sin conexión")) {
+            break; // no hay internet: no sigas intentando
         }
     }
 
@@ -249,6 +287,5 @@ pub async fn translate_lines(lines: Vec<String>, target: String) -> Result<Trans
         errors.dedup();
         return Err(if errors.is_empty() { "no se pudo traducir".into() } else { errors.join(" · ") });
     }
-    let lang = most_common(langs.into_iter().filter(|l| !l.is_empty()).collect());
-    Ok(Translated { lang, lines: result })
+    Ok(Translated { lang: most_common(langs), lines: result })
 }
